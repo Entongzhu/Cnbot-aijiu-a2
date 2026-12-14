@@ -1,0 +1,7 @@
+{
+  "main_host": "192.168.10.166",
+  "left_arm": { "host": "192.168.10.18", "port": 8080 },
+  "right_arm": { "host": "192.168.10.19", "port": 8080 },
+  "image_port": 5001,
+  "camera": { "width": 1280, "height": 720, "fps": 6 }
+}

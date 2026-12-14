@@ -1,0 +1,17 @@
+[Unit]
+Description=A2 showroom operator service
+After=network.target
+
+[Service]
+Type=simple
+User=firefly
+WorkingDirectory=/home/firefly/aijiu_a2/current
+Environment=PYTHONUTF8=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+RuntimeDirectory=aijiu-showroom
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStart=/home/firefly/aijiu_a2/runtime/bin/python -u -m aijiu showroom-service --socket /run/aijiu-showroom/control.sock
+
+[Install]
+WantedBy=multi-user.target

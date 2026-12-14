@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+
+project="$HOME/aijiu_a2/current"
+python="$HOME/aijiu_a2/runtime/bin/python"
+
+if [ ! -x "$python" ] || [ ! -d "$project" ]; then
+    printf '%s\n' '展厅入口尚未部署，请联系技术人员。' >&2
+    exit 1
+fi
+
+cd "$project"
+export PYTHONUTF8=1
+exec "$python" -u -m aijiu showroom --socket /run/aijiu-showroom/control.sock
