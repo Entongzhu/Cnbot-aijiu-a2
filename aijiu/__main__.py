@@ -14,6 +14,8 @@ def _parser():
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("check", help="check configuration, assets and dependency availability offline")
     commands.add_parser("camera", help="open the Orbbec camera and serve RGB-D frames over HTTP")
+    from .vision_cli import add_vision_command
+    add_vision_command(commands)
     showroom = commands.add_parser("showroom", help="open the single-window Chinese operator menu")
     showroom.add_argument("--simulate", action="store_true", help="use local simulated devices")
     showroom.add_argument("--socket", type=Path, help="local board service socket")
@@ -104,6 +106,9 @@ def main(argv=None):
     if args.command == "showroom" and args.simulate and args.socket is not None:
         parser.error("--simulate uses a private local connection and cannot be combined with --socket")
     try:
+        if args.command == "vision-test":
+            from .vision_cli import run_vision
+            return run_vision(args)
         if args.command == "showroom":
             return _showroom(args)
         if args.command == "showroom-step":

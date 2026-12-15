@@ -1,4 +1,4 @@
-"""Bucket detection and the legacy HSV diagnostic, with explicit projection."""
+"""Bucket detection with explicit projection. Back analysis lives in back.py."""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,29 +34,46 @@ def _aligned_rgbd(image, depth):
     return image, depth
 
 
-def _positive_finite(pixels):
-    pixels = pixels.astype(np.float32)
-    return pixels[(pixels > 0) & np.isfinite(pixels)]
+def white_surface_depth(depth, white_polygon, *, white_contour=None):
+    """Estimate visible surface depth in mm, clipping the central patch to the curved stripe."""
+    import cv2
 
-
-def _bucket_depth(depth, box, x, y):
-    height, width = depth.shape
-    if not (0 <= x < width and 0 <= y < height):
+    corners = np.asarray(white_polygon, dtype=float)
+    if corners.shape != (4, 2) or not np.isfinite(corners).all():
         return None
-
-    center = depth[max(0, y - 3):min(height, y + 4), max(0, x - 3):min(width, x + 4)]
-    valid = _positive_finite(center)
-    if valid.size:
-        return float(valid.mean())
-
-    x1, y1, x2, y2 = box
-    inset_x, inset_y = (x2 - x1) * 0.25, (y2 - y1) * 0.25
-    x_min, x_max = max(0, round(x1 + inset_x)), min(width, round(x2 - inset_x))
-    y_min, y_max = max(0, round(y1 + inset_y)), min(height, round(y2 - inset_y))
-    if x_min >= x_max or y_min >= y_max:
+    across = ((corners[1] - corners[0]) + (corners[2] - corners[3])) / 2
+    along = ((corners[3] - corners[0]) + (corners[2] - corners[1])) / 2
+    # Stay near the central face of the cylinder and away from adjacent stripes.
+    offsets = np.array([[-.18, -.28], [.18, -.28], [.18, .28], [-.18, .28]])
+    xy = np.rint(corners.mean(axis=0) + offsets @ [across, along]).astype(np.int32)
+    x, y, w, h = cv2.boundingRect(xy)
+    if x < 0 or y < 0 or x + w > depth.shape[1] or y + h > depth.shape[0]:
         return None
-    valid = _positive_finite(depth[y_min:y_max, x_min:x_max])
-    return float(np.median(valid)) if valid.size else None
+    mask = cv2.fillConvexPoly(np.zeros((h, w), np.uint8), xy - np.int32([x, y]), 1)
+    required = max(9, .55 * np.count_nonzero(mask))
+    if white_contour is not None:
+        # At steep viewing angles the tangent patch can cross the curved
+        # edge of the white band. Keep the original minimum sample count.
+        try:
+            contour = np.asarray(white_contour, dtype=float)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if (contour.ndim != 2 or contour.shape[1] != 2 or len(contour) < 3
+                or not np.isfinite(contour).all() or (contour < 0).any()
+                or (contour >= depth.shape[:2][::-1]).any()):
+            return None
+        local = np.rint(contour).astype(np.int32) - np.int32([x, y])
+        mask &= cv2.fillPoly(np.zeros_like(mask), [local], 1)
+    values = depth[y:y+h, x:x+w][mask > 0].astype(np.float32)
+    valid = values[np.isfinite(values) & (values > 0)]
+    if valid.size < required:
+        return None
+    median = float(np.median(valid))
+    # A majority cluster must remain after ignoring holes and far outliers.
+    inliers = valid[np.abs(valid - median) <= max(6., .025 * median)]
+    if inliers.size < .75 * valid.size:
+        return None
+    return float(np.median(inliers))
 
 
 def _project(project_point, label, x, y, depth_mm):
@@ -64,6 +81,26 @@ def _project(project_point, label, x, y, depth_mm):
     if len(pose) != 3 or not np.isfinite(pose).all():
         raise ValueError("Camera projection must return three finite coordinates")
     return pose
+
+
+def _unique_grip(image, candidates):
+    """Several YOLO boxes may cover one sleeve. Require geometric agreement."""
+    from .grip import detect_grip
+
+    selected = None
+    for target in sorted(candidates, key=lambda item: item.confidence, reverse=True):
+        grip = detect_grip(image, box=target.box)
+        if not grip["ok"]:
+            return None
+        if selected is None:
+            selected = grip
+            continue
+        reference = np.asarray(selected["white_polygon"])
+        thickness = np.linalg.norm(reference[3] - reference[0])
+        distance = np.linalg.norm(np.asarray(grip["center"]) - selected["center"])
+        if distance > max(2., .25 * thickness):
+            return None
+    return selected
 
 
 class CameraDetector:
@@ -115,7 +152,8 @@ class CameraDetector:
         """Return left/right hand pixels followed by four bucket XYZ triples in mm.
 
         ``project_point`` carries calibrated camera geometry supplied by the caller.
-        Unsupported labels and buckets with missing depth yield empty triples.
+        YOLO supplies identity and a search region only. Coordinates refer to the
+        visible white-band surface. Ambiguous or unverified buckets yield empty triples.
         """
         if not callable(project_point):
             raise ValueError("Bucket coordinates require a calibrated projection")
@@ -123,8 +161,6 @@ class CameraDetector:
             return EMPTY_RESULT
         image, depth = _aligned_rgbd(image, depth)
         detections = self._predict(image)
-        if not detections:
-            detections = self._predict(image[..., ::-1].copy())
 
         left_hand = right_hand = None
         buckets = {}
@@ -135,53 +171,20 @@ class CameraDetector:
             elif detection.label == "right hand":
                 right_hand = (round(x1), round(y1))
             elif detection.label in BUCKET_LABELS:
-                current = buckets.get(detection.label)
-                if current is None or detection.confidence > current.confidence:
-                    buckets[detection.label] = detection
+                buckets.setdefault(detection.label, []).append(detection)
 
         coordinates = [left_hand, right_hand]
         for label in BUCKET_LABELS:
-            target = buckets.get(label)
-            if target is None:
+            grip = _unique_grip(image, buckets.get(label, []))
+            if grip is None:
                 coordinates.extend(EMPTY_POSE)
                 continue
-            x1, y1, x2, y2 = target.box
-            x, y = round((x1 + x2) / 2), round((y1 + y2) / 2)
-            depth_mm = _bucket_depth(depth, target.box, x, y)
+            x, y = (round(v) for v in grip["center"])
+            depth_mm = white_surface_depth(depth, grip["white_polygon"],
+                                           white_contour=grip.get("white_contour"))
             pose = EMPTY_POSE if depth_mm is None else _project(project_point, label, x, y, depth_mm)
             coordinates.extend(pose)
         return tuple(coordinates)
-
-
-def skin_detection_hsv(image, depth, *, project_point: ProjectPoint):
-    """Return a diagnostic skin-color candidate, not a verified back position."""
-    if not callable(project_point):
-        raise ValueError("HSV candidate coordinates require a calibrated projection")
-    if image is None or depth is None:
-        return (None, *EMPTY_POSE)
-
-    import cv2
-
-    image, depth = _aligned_rgbd(image, depth)
-    hue, saturation, value = cv2.split(cv2.cvtColor(image, cv2.COLOR_BGR2HSV))
-    skin = ((15 < hue) & (hue < 30) & (54 < saturation) & (saturation < 97)
-            & (199 < value) & (value < 248))
-    mask = skin.astype(np.uint8) * 255
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
-    width = image.shape[1]
-    x_offset, x_end = int(width * 0.1), int(width * 0.9)
-    if x_offset >= x_end:
-        return (None, *EMPTY_POSE)
-    contours, _ = cv2.findContours(mask[:, x_offset:x_end], cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if not contours:
-        return (None, *EMPTY_POSE)
-    x, y, box_width, box_height = cv2.boundingRect(max(contours, key=cv2.contourArea))
-    x, y = x_offset + x + box_width // 4, y + box_height // 2
-    depth_mm = float(depth[y, x])
-    if not np.isfinite(depth_mm) or depth_mm <= 0:
-        return ((x, y), *EMPTY_POSE)
-    return ((x, y), *_project(project_point, "skin", x, y, depth_mm))
 
 
 def make_bucket_locator(latest_frame, project_point: ProjectPoint, *, detector=None):
